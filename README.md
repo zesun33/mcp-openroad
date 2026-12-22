@@ -12,7 +12,7 @@ Run physical-design stages and inspect timing for a netlist through an MCP serve
 
 **What to expect:** Tool availability, then placement/routing artifacts and stage-specific timing metrics.
 
-**Current scope:** Published MCP server. The npx command starts a stdio server that waits for a client; EDA execution also needs its documented host/container tools.
+**Current scope:** Requires a usable clock, constrained paths and measured setup and hold. Detailed SKY130 runs preserve a powered implementation reference and SPEF.
 
 **Start here:** [Runtime requirements and configuration](README.md#execution-runtime).
 
@@ -143,17 +143,48 @@ Inside `openroad_pnr`, PDN runs after floorplan/tap and **before place**. The st
 
 ---
 
+## Reproducing the SKY130 counter
+
+Build this checkout with `npm run build`. Set `MCP_OPENROAD_PDK_ROOT` to the volare version directory containing `sky130A`. In a fresh working directory, copy `fixtures/counter_sky130.v` and `fixtures/counter_sky130.sdc` together. Set `cwd` to that directory for this `openroad_pnr` call.
+
+```json
+{
+  "netlist_file": "counter_sky130.v",
+  "top_module": "counter",
+  "sdc_file": "counter_sky130.sdc",
+  "clock_period_ns": 2,
+  "core_utilization": 0.35,
+  "platform": "sky130",
+  "tapcells": true,
+  "pdn": true,
+  "cts": true,
+  "detail_route": true,
+  "fillers": true,
+  "output_def": "counter.def",
+  "timeout_ms": 300000
+}
+```
+
+The SDC sets a single clock. If supplied, `clock_period_ns` must agree with it. Without an SDC, the server looks for one port named `clk` or `clock` and uses the requested period or 1 ns. Generated I/O delays are 10% of that period. Raw OpenROAD output goes to `timingReportFile`.
+
+- Require `success`, `timing.valid` and `timing.timingMet`. Valid timing can still fail setup or hold. Missing metrics are null. `constrainedPaths` counts the reported path samples.
+- SKY130 with CTS records `preRepairTiming` at placement, then attempts hold repair with 40 ps margin. The original clock stays fixed. Compare `setupSlack` and `holdSlack` in ns before and after. `holdBuffers` counts the inserted buffers.
+- Detailed SKY130 routing requires real signal wires, a clean final router report, and fresh nominal OpenRCX SPEF. Confirm `timing.parasitics` is `extracted`. The standalone STA tool uses placement estimates. The counter run covers one TT 100 °C, 1.80 V corner.
+- With both PDN and CTS enabled, `poweredSpiceFile` contains the post-repair implementation and includes the PDK models. Compare it with Magic extraction of the merged GDS using the same PDK. KLayout DRC and Netgen LVS remain separate checks.
+
+The integration suite runs these PDK checks when the PDK root is set. Run `npm run test:unit` and `node --import tsx --test tests/integration.test.ts` from an isolated checkout with the EDA image available.
+
 ## Tools Exposed
 
 | Tool | Parameters | Engine | Description |
 | :--- | :--- | :--- | :--- |
-| `openroad_pnr` | `netlist_file: string`<br>`top_module: string`<br>`sdc_file?: string`<br>`clock_period_ns?: number`<br>`core_utilization?: number`<br>`platform?: "nangate45" \| "sky130"`<br>`detail_route?: boolean`<br>`tapcells?: boolean`<br>`fillers?: boolean`<br>`pdn?: boolean`<br>`cts?: boolean`<br>`output_def?: string`<br>`cwd?: string` | OpenROAD Full Flow | Automated end-to-end physical design (floorplanning, placement, routing, and STA) returning area, utilization, wirelength, and timing slack metrics. `platform: "sky130"` routes on `sky130_fd_sc_hd` (tt corner, `unithd` site) via a host-side volare PDK (`MCP_OPENROAD_PDK_ROOT`, mounted at `/pdk`); without it the tool errors honestly. All step tools (`floorplan`, `place`, `route`, `sta`, `cts`, `detail_route`, `power`, `pdn`) accept the same `platform` param. `detail_route: true` runs detailed routing inside `openroad_pnr` (default false, global-route-only); Sky130 LVS needs it. `tapcells`/`fillers` insert well-tap/endcap (`tap_1`/`decap_4`, distance 14) and filler/decap cells on Sky130. `pdn: true` inserts a stdcell power grid (met1 followpins + met4/met5 straps, ORFS-class pitch 56 µm) after floorplan/tap and **before place** so GPL sees straps; nangate45 errors honestly. `cts: true` runs TritonCTS after place (`clkbuf_16/8/4` on Sky130) then legalizes before `global_route`. `openroad_pnr` fails if `detail_route` wrote 0 signal wires. |
+| `openroad_pnr` | `netlist_file: string`<br>`top_module: string`<br>`sdc_file?: string`<br>`clock_period_ns?: number`<br>`core_utilization?: number`<br>`platform?: "nangate45" \| "sky130"`<br>`detail_route?: boolean`<br>`tapcells?: boolean`<br>`fillers?: boolean`<br>`pdn?: boolean`<br>`cts?: boolean`<br>`output_def?: string`<br>`cwd?: string` | OpenROAD Full Flow | Automated end-to-end physical design (floorplanning, placement, routing, and STA) returning area, utilization, wirelength, and timing slack metrics. `platform: "sky130"` routes on `sky130_fd_sc_hd` (tt corner, `unithd` site) via a host-side volare PDK (`MCP_OPENROAD_PDK_ROOT`, mounted at `/pdk`); without it the tool errors honestly. All step tools (`floorplan`, `place`, `route`, `sta`, `cts`, `detail_route`, `power`, `pdn`) accept the same `platform` param. `detail_route: true` runs detailed routing inside `openroad_pnr` (default false, global-route-only); Sky130 LVS needs it. `tapcells`/`fillers` insert well-tap/endcap (`tapvpwrvgnd_1`/`decap_4`, distance 14) and filler/decap cells on Sky130. `pdn: true` inserts a stdcell power grid (met1 followpins + met4/met5 straps, pitch 56 µm or 22 µm for cores under 35 µm) after floorplan/tap and **before place** so GPL sees straps; nangate45 errors honestly. `cts: true` runs TritonCTS after place (`clkbuf_16/8/4` on Sky130) then legalizes before `global_route`. `openroad_pnr` fails if `detail_route` wrote 0 signal wires. |
 | `openroad_floorplan` | `netlist_file: string`<br>`top_module: string`<br>`die_width?: number`<br>`die_height?: number`<br>`core_margin?: number`<br>`output_def?: string`<br>`cwd?: string` | `initialize_floorplan`, `place_pins` | Initializes ASIC floorplan boundaries, core/die sizing, and I/O pin placement, generating a floorplan DEF file. |
 | `openroad_place` | `floorplan_def: string`<br>`top_module: string`<br>`density?: number`<br>`output_def?: string`<br>`cwd?: string` | `global_placement`, `detailed_placement` | Performs standard cell global analytical placement (RePLace) and legalized detailed placement (DPL). |
 | `openroad_route` | `placed_def: string`<br>`top_module: string`<br>`output_def?: string`<br>`cwd?: string` | `global_route` | Performs global routing (FastRoute) on a placed DEF, reporting wirelength estimates. Follow with `openroad_detail_route` for DRC reporting. |
 | `openroad_sta` | `def_file: string`<br>`top_module: string`<br>`sdc_file?: string`<br>`clock_period_ns?: number`<br>`cwd?: string` | OpenSTA | Performs static timing analysis on placed or routed DEF files, reporting Worst Negative Slack (WNS), Total Negative Slack (TNS), and critical paths. |
 | `openroad_cts` | `placed_def: string`<br>`top_module: string`<br>`sdc_file?: string`<br>`clock_period_ns?: number`<br>`output_def?: string`<br>`cwd?: string` | `clock_tree_synthesis` | Runs CTS on a placed DEF, reporting inserted clock buffers/nets and post-CTS timing. |
-| `openroad_detail_route` | `routed_def: string`<br>`top_module: string`<br>`output_def?: string`<br>`cwd?: string` | `detailed_route` | Runs detailed routing with honest DRC issue counts and samples (completes with findings; check `drcIssues`). Reports `routedWires` with a warning when zero (e.g. CTS pin-access failures route nothing). |
+| `openroad_detail_route` | `routed_def: string`<br>`top_module: string`<br>`output_def?: string`<br>`cwd?: string` | `detailed_route` | Runs detailed routing with honest DRC issue counts and samples (completes with findings; check `drcIssues`). Fails on zero routed signal wires or routing errors. Power stripes alone cannot satisfy `routedWires`. |
 | `openroad_sta_corners` | `def_file: string`<br>`top_module: string`<br>`liberty_files: string[]`<br>`corner_names?: string[]`<br>`sdc_file?: string`<br>`clock_period_ns?: number`<br>`cwd?: string` | OpenSTA | STA across Liberty corners with per-corner WNS/TNS plus the worst corner. |
 | `openroad_power` | `def_file: string`<br>`top_module: string`<br>`sdc_file?: string`<br>`clock_period_ns?: number`<br>`cwd?: string` | `report_power` | Power totals plus per-group breakdown. True IR-drop needs PSM (absent in OpenROAD 2.0). |
 | `openroad_pdn` | `placed_def: string`<br>`top_module: string`<br>`output_def?: string`<br>`cwd?: string` | `pdngen` | Inserts a Sky130 stdcell power grid (VPWR/VGND global connections, met1 followpins, met4/met5 straps). The step tool still takes a placed DEF. Inside `openroad_pnr`, PDN runs after floorplan/tap and **before place** (ORFS order) so cells are not parked under straps — post-place PDN + CTS was DRT-0073 on clkbuf pins. Nangate45 errors honestly. |

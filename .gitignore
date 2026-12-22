@@ -3,6 +3,10 @@ dist/
 *.log
 *.def
 *.sdc
+!fixtures/*.sdc
+*.spef
+*.powered.spice
+*.powered.cdl
 build_pnr/
 .DS_Store
 

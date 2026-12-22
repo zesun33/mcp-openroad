@@ -1,4 +1,8 @@
 import test from 'node:test';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { artifactStamp, assertDefWritten } from '../src/def_guard.js';
 import assert from 'node:assert/strict';
 import {
   getDefaultPlatformPaths,
@@ -41,17 +45,18 @@ test('sky130 P&R script uses PDK tech, site, layers, and density headroom', () =
   assert.ok(tcl.includes('initialize_floorplan -site "unithd"'));
   assert.ok(tcl.includes('place_pins -hor_layer met3 -ver_layer met2'));
   // 0.5 utilization + 0.15 margin (GPL-0302 headroom, proven live).
-  assert.ok(tcl.includes('global_placement -density 0.65'));
+  assert.ok(tcl.includes('set desired_density 0.65'));
   assert.ok(tcl.includes('write_def "counter_sky130.def"'));
 });
 
-test('nangate45 P&R script keeps exact density tie', () => {
+test('placement accounts for fixed cells and row rounding', () => {
   const plat = getDefaultPlatformPaths();
   const tcl = generatePnrTcl(
     { netlistFile: 'counter.v', topModule: 'counter', coreUtilization: 0.4, outputDef: 'c.def' },
     plat
   );
-  assert.ok(tcl.includes('global_placement -density 0.4'));
+  assert.ok(tcl.includes('set desired_density 0.4'));
+  assert.ok(tcl.includes('gpl::get_global_placement_uniform_density'));
   assert.ok(tcl.includes('place_pins -hor_layer metal3 -ver_layer metal2'));
 });
 
@@ -71,7 +76,7 @@ test('pnr script emits tapcell and filler blocks only when requested with config
   assert.ok(!plain.includes('tapcell '), 'taps off by default');
   assert.ok(!plain.includes('filler_placement'), 'fillers off by default');
   const full = generatePnrTcl({ ...base, tapcells: true, fillers: true }, sky);
-  assert.ok(full.includes('tapcell -tapcell_master sky130_fd_sc_hd__tap_1 -endcap_master sky130_fd_sc_hd__decap_4 -distance 14'));
+  assert.ok(full.includes('tapcell -tapcell_master sky130_fd_sc_hd__tapvpwrvgnd_1 -endcap_master sky130_fd_sc_hd__decap_4 -distance 14'));
   assert.ok(full.includes('filler_placement {sky130_fd_sc_hd__fill_1 sky130_fd_sc_hd__fill_2 sky130_fd_sc_hd__fill_4 sky130_fd_sc_hd__fill_8 sky130_fd_sc_hd__decap_4 sky130_fd_sc_hd__decap_8}'));
   // Tap before place (ORFS floorplan order); fillers after routing.
   assert.ok(full.indexOf('tapcell ') < full.indexOf('global_placement'));
@@ -106,7 +111,7 @@ test('sky130 platform ships a PDN grid; nangate45 does not', () => {
   assert.ok(cmds.includes('-pin_pattern {^VPWR$} -power'));
   assert.ok(cmds.includes('-pin_pattern {^VGND$} -ground'));
   assert.ok(cmds.includes('set_voltage_domain -name {CORE} -power {VDD} -ground {VSS}'));
-  assert.ok(cmds.includes('define_pdn_grid -name {grid} -pins {met5}'));
+  assert.ok(cmds.includes('define_pdn_grid -name {grid} -pins {met4 met5}'));
   assert.ok(cmds.includes('add_pdn_stripe -grid {grid} -layer {met1} -width {0.48} -followpins'));
   assert.ok(cmds.includes('add_pdn_stripe -grid {grid} -layer {met4} -width {1.6} -pitch {56} -offset {2}'));
   assert.ok(cmds.includes('add_pdn_connect -grid {grid} -layers {met1 met4}'));
@@ -166,7 +171,7 @@ test('sky130 CTS uses clkbuf_16/8/4 not inferred clkbuf_1', () => {
   assert.equal(generateCtsCommand(getDefaultPlatformPaths()), 'clock_tree_synthesis');
 });
 
-test('sky130 pnr script sets routing layers, wire RC, and global-routing parasitics', () => {
+test('sky130 detail route uses extracted RC, after hold repair', () => {
   const sky = getSky130PlatformPaths('/pdk');
   const tcl = generatePnrTcl(
     { netlistFile: 'c.v', topModule: 'c', outputDef: 'c.def', detailRoute: true, cts: true },
@@ -177,7 +182,10 @@ test('sky130 pnr script sets routing layers, wire RC, and global-routing parasit
   assert.ok(tcl.includes('set_wire_rc -clock -layer met5'));
   assert.ok(tcl.includes('global_route -congestion_iterations 50'));
   assert.ok(tcl.includes('detailed_route -bottom_routing_layer met1 -top_routing_layer met5'));
-  assert.ok(tcl.includes('estimate_parasitics -global_routing'));
+  assert.ok(tcl.includes('estimate_parasitics -placement'));
+  assert.ok(tcl.includes('repair_timing -hold'));
+  assert.ok(tcl.includes('extract_parasitics -ext_model_file'));
+  assert.ok(tcl.includes('read_spef "c.def.spef"'));
   const nang = generatePnrTcl(
     { netlistFile: 'c.v', topModule: 'c', outputDef: 'c.def', detailRoute: true },
     getDefaultPlatformPaths()
@@ -185,4 +193,19 @@ test('sky130 pnr script sets routing layers, wire RC, and global-routing parasit
   assert.ok(nang.includes('\nglobal_route\n'));
   assert.ok(nang.includes('\ndetailed_route\n'));
   assert.ok(!nang.includes('set_routing_layers'));
+});
+
+test('DEF readback requires a fresh, complete design of the requested name', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'openroad-stale-'));
+  try {
+    const def = 'counter.def';
+    await writeFile(join(cwd, def), 'DESIGN counter ;\nEND DESIGN\n');
+    assert.match(assertDefWritten(cwd, def, artifactStamp(cwd, def), 'counter')!, /stale/);
+    assert.match(assertDefWritten(cwd, def, undefined, 'other')!, /wrong DESIGN/);
+    assert.equal(assertDefWritten(cwd, def, undefined, 'counter'), null);
+    await writeFile(join(cwd, def), 'DESIGN counter ;\n');
+    assert.match(assertDefWritten(cwd, def, undefined, 'counter')!, /Incomplete/);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 });

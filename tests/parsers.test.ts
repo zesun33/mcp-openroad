@@ -37,6 +37,16 @@ legalized HPWL            230.8 u
 
 test('parseOpenStaReport extracts timing slack and critical paths accurately', () => {
   const staLog = `
+MCP_RC placement
+MCP_CLOCK 1 1.0 4
+MCP_HOLD
+worst slack 0.02
+Startpoint: Q
+Endpoint: D
+Path Group: core_clock
+Path Type: min
+    0.02 slack (MET)
+
 Startpoint: rst (input port clocked by core_clock)
 Endpoint: _20_ (recovery check against rising-edge clock core_clock)
 Path Group: asynchronous
@@ -49,24 +59,38 @@ Path Type: max
 
 wns 0.00
 tns 0.00
+MCP_SETUP
 worst slack 0.84
 `;
 
   const parsed = parseOpenStaReport(staLog);
 
   assert.equal(parsed.timing.timingMet, true);
+  assert.equal(parseOpenStaReport(staLog + "MCP_CLOCK 1 2.0 4\n").timing.valid, false);
+  assert.equal(parseOpenStaReport(staLog.replace("MCP_HOLD", "")).timing.valid, false);
+  assert.equal(parseOpenStaReport(staLog.replace("MCP_HOLD\nworst slack 0.02", "MCP_HOLD\nworst slack -0.02")).timing.timingMet, false);
   assert.equal(parsed.timing.wns, 0.0);
   assert.equal(parsed.timing.tns, 0.0);
-  assert.equal(parsed.criticalPaths.length, 1);
-  assert.equal(parsed.criticalPaths[0].startpoint, 'rst (input port clocked by core_clock)');
-  assert.equal(parsed.criticalPaths[0].endpoint, '_20_ (recovery check against rising-edge clock core_clock)');
-  assert.equal(parsed.criticalPaths[0].slack, 0.84);
-  assert.equal(parsed.criticalPaths[0].pathGroup, 'asynchronous');
-  assert.equal(parsed.criticalPaths[0].pathType, 'max');
+  assert.equal(parsed.criticalPaths.length, 2);
+  assert.equal(parsed.criticalPaths[1].startpoint, 'rst (input port clocked by core_clock)');
+  assert.equal(parsed.criticalPaths[1].endpoint, '_20_ (recovery check against rising-edge clock core_clock)');
+  assert.equal(parsed.criticalPaths[1].slack, 0.84);
+  assert.equal(parsed.criticalPaths[1].pathGroup, 'asynchronous');
+  assert.equal(parsed.criticalPaths[1].pathType, 'max');
 });
 
 test('parseOpenStaReport flags timing violations when slack is negative', () => {
   const staLog = `
+MCP_RC placement
+MCP_CLOCK 1 1.0 4
+MCP_HOLD
+worst slack 0.02
+Startpoint: Q
+Endpoint: D
+Path Group: core_clock
+Path Type: min
+    0.02 slack (MET)
+
 Startpoint: in_a
 Endpoint: out_q
 Path Group: core_clock
@@ -75,6 +99,7 @@ Path Type: max
 
 wns -0.35
 tns -1.40
+MCP_SETUP
 worst slack -0.35
 `;
 
@@ -82,8 +107,8 @@ worst slack -0.35
   assert.equal(parsed.timing.timingMet, false);
   assert.equal(parsed.timing.wns, -0.35);
   assert.equal(parsed.timing.tns, -1.40);
-  assert.equal(parsed.criticalPaths.length, 1);
-  assert.equal(parsed.criticalPaths[0].slack, -0.35);
+  assert.equal(parsed.criticalPaths.length, 2);
+  assert.equal(parsed.criticalPaths[1].slack, -0.35);
 });
 
 test('parseCtsSummary reads inserted buffers and nets', () => {
@@ -149,4 +174,11 @@ END NETS
 `;
   assert.equal(countRoutedWires(def), 3);
   assert.equal(countSignalRoutedWires(def), 0);
+});
+
+test('empty, unclocked or violated timing can never imply timing met', () => {
+  for (const input of ['', 'PNR_COMPLETE', 'wns 0.0\ntns 0.0', 'Startpoint: A\nEndpoint: B\n-0.41 slack (VIOLATED)']) {
+    assert.equal(parseOpenStaReport(input).timing.timingMet, false);
+  }
+  assert.equal(parseOpenStaReport('').timing.wns, null);
 });

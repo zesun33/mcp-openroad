@@ -55,7 +55,7 @@ export function createServer(): Server {
           },
           clock_period_ns: {
             type: 'number',
-            description: 'Target clock period in ns if no SDC provided (default: 1.0).',
+            description: 'Infer a clock with this period in ns (default 1.0), or cross-check an SDC period when both are supplied.',
           },
           core_utilization: {
             type: 'number',
@@ -236,7 +236,7 @@ export function createServer(): Server {
           placed_def: { type: 'string', description: 'Placed DEF file path (output of openroad_place).' },
           top_module: { type: 'string', description: 'Name of the top-level module.' },
           sdc_file: { type: 'string', description: 'Optional SDC timing constraints file path.' },
-          clock_period_ns: { type: 'number', description: 'Target clock period in ns if no SDC provided (default: 1.0).' },
+          clock_period_ns: { type: 'number', description: 'Infer a clock with this period in ns (default 1.0), or cross-check an SDC period when both are supplied.' },
           output_def: { type: 'string', description: 'Output CTS DEF file path.' },
           cwd: { type: 'string', description: 'Optional working directory.' },
           timeout_ms: { type: 'number', description: 'Timeout in milliseconds.' },
@@ -247,7 +247,7 @@ export function createServer(): Server {
     {
       name: 'openroad_detail_route',
       description:
-        'Runs detailed routing on a globally-routed DEF file and reports DRC issue counts with samples. Completes even with findings; check drcIssues before signoff.',
+        'Runs detailed routing on a globally-routed DEF file and reports DRC issue counts with samples. Requires signal wires and reports pin-access failures.',
       inputSchema: {
         type: 'object',
         properties: {

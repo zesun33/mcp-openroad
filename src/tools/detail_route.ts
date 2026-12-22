@@ -2,9 +2,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolRunner } from '../runner.js';
-import { assertDefWritten } from '../def_guard.js';
+import { assertDefWritten, artifactStamp } from '../def_guard.js';
 import { resolvePlatformPaths, generateDetailRouteTcl } from '../flow/generator.js';
-import { parseOpenRoadOutput, parseDrcIssues, countRoutedWires } from '../parsers/metric_parser.js';
+import { parseOpenRoadOutput, parseDrcIssues, countSignalRoutedWires } from '../parsers/metric_parser.js';
 import { DetailRouteResult } from '../parsers/types.js';
 
 export const openroadDetailRouteSchema = z.object({
@@ -32,6 +32,7 @@ export async function handleOpenroadDetailRoute(
     defaultPlatform
   );
 
+  const before = artifactStamp(args.cwd, outDef);
   const res = await runner.runTcl(tcl, {
     cwd: args.cwd,
     timeoutMs: args.timeout_ms,
@@ -40,32 +41,21 @@ export async function handleOpenroadDetailRoute(
   const metrics = parseOpenRoadOutput(res.stdout, res.stderr);
   const drc = parseDrcIssues(res.stdout);
 
-  // detailed_route completes (writes DEF) even with DRC/access findings;
-  // report them honestly instead of failing the tool.
-  const markersOk = res.exitCode === 0 && res.stdout.includes('DETAIL_ROUTE_COMPLETE');
-  const missingDef = markersOk ? assertDefWritten(args.cwd, outDef) : null;
-  const success = markersOk && missingDef === null;
+  const markersOk = res.exitCode === 0 && !res.timedOut && !/^Error:|\[ERROR /m.test(res.stdout + "\n" + res.stderr) && res.stdout.includes('DETAIL_ROUTE_COMPLETE');
+  const missingDef = markersOk ? assertDefWritten(args.cwd, outDef, before, args.top_module) : null;
+  const errors: string[] = [];
+  if (!markersOk) {
+    errors.push(res.timedOut ? 'Detail route timed out' : drc.samples[0] || res.stderr.trim() || 'Detail route failed');
+  } else if (missingDef) errors.push(missingDef);
 
-  // Success means the router executed; routedWires tells whether it
-  // actually routed anything (CTS-buffer pin-access failures can yield
-  // an unchanged DEF with zero wires — see DRT-0073).
   let routedWires: number | undefined;
-  if (success) {
-    try {
-      const base = path.resolve(args.cwd || process.cwd());
-      const abs = path.isAbsolute(outDef) ? outDef : path.join(base, outDef);
-      routedWires = countRoutedWires(fs.readFileSync(abs, 'utf-8'));
-    } catch {
-      routedWires = undefined;
-    }
+  if (!errors.length) {
+    const abs = path.resolve(args.cwd || process.cwd(), outDef);
+    routedWires = countSignalRoutedWires(fs.readFileSync(abs, 'utf8'));
+    if (!routedWires) errors.push('Detailed route produced no signal wires');
   }
+  const success = !errors.length;
   const warnings = metrics.warnings.slice(0, 10);
-  if (success && routedWires === 0) {
-    warnings.unshift(
-      'Detail route completed but routed 0 wires; check DRC samples for pin-access (DRT-0073) or rerun without prior CTS.'
-    );
-  }
-
   const result: DetailRouteResult = {
     success,
     drcIssues: drc.count,
@@ -73,7 +63,7 @@ export async function handleOpenroadDetailRoute(
     ...(routedWires !== undefined ? { routedWires } : {}),
     defFile: success ? outDef : undefined,
     warnings,
-    errors: missingDef ? [missingDef] : res.exitCode !== 0 ? [res.stderr.trim() || 'Detail route execution failed'] : [],
+    errors,
   };
 
   return {

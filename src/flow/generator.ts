@@ -7,7 +7,7 @@ export interface PlatformPaths {
   pinVerLayer: string;
   // Extra headroom added to core utilization for the placer's target
   // density. Sky130 needs ~0.15 on small designs (GPL-0302 otherwise);
-  // nangate45 keeps proven exact-tie behavior when unset.
+  // use GPL to account for rows lost to grid rounding and fixed cells.
   densityMargin?: number;
   // Well-tap / endcap insertion (sky130 needs these; no PDN required).
   tapcellMaster?: string;
@@ -28,6 +28,8 @@ export interface PlatformPaths {
   wireRcSignalLayer?: string;
   wireRcClockLayer?: string;
   ctsRootBuf?: string;
+  spiceModels?: string;
+  rcxModel?: string;
   ctsBufList?: string[];
 }
 
@@ -73,7 +75,10 @@ export function getSky130PlatformPaths(pdkRoot: string): PlatformPaths {
     pinHorLayer: 'met3',
     pinVerLayer: 'met2',
     densityMargin: 0.15,
-    tapcellMaster: 'sky130_fd_sc_hd__tap_1',
+    // PDK FP_WELLTAP_CELL ties wells physically to the power rails.
+    tapcellMaster: 'sky130_fd_sc_hd__tapvpwrvgnd_1',
+    spiceModels: rel('libs.ref/sky130_fd_sc_hd/spice/sky130_fd_sc_hd.spice'),
+    rcxModel: rel('libs.tech/openlane/rules.openrcx.sky130A.nom.spef_extractor'),
     endcapMaster: 'sky130_fd_sc_hd__decap_4',
     tapDistance: 14,
     fillerMasters: [
@@ -94,7 +99,7 @@ export function getSky130PlatformPaths(pdkRoot: string): PlatformPaths {
       powerPinPatterns: ['^VPWR$', '^VPB$'],
       groundPinPatterns: ['^VGND$', '^VNB$'],
       gridName: 'grid',
-      pinLayers: ['met5'],
+      pinLayers: ['met4', 'met5'],
       stripes: [
         { layer: 'met1', width: 0.48, followpins: true },
         { layer: 'met4', width: 1.6, pitch: 56.0, offset: 2.0 },
@@ -212,28 +217,61 @@ export interface PnrScriptOptions {
   cts?: boolean;
 }
 
+/** A supplied SDC is always read as-is. Support one real design clock.
+ * An explicit period is a cross-check, never a request to edit the SDC. */
+function clockTcl(options: { sdcFile?: string; clockPeriodNs?: number }): string {
+  if (options.sdcFile) {
+    return `if {![file isfile "${options.sdcFile}"]} { error "Missing SDC" }
+read_sdc "${options.sdcFile}"`;
+  }
+  return `set candidates [get_ports -quiet {clk clock}]
+if {[llength $candidates] != 1} { error "Specify an SDC with one clock" }
+create_clock -name core_clock -period ${options.clockPeriodNs ?? 1} $candidates
+set_input_delay -clock core_clock [expr {${options.clockPeriodNs ?? 1} * 0.1}] [all_inputs]
+set_output_delay -clock core_clock [expr {${options.clockPeriodNs ?? 1} * 0.1}] [all_outputs]`;
+}
+
+function reportTcl(rc: string, initial = false): string {
+  return `puts "MCP_TIMING_BEGIN ${initial ? 'initial' : 'final'}"
+puts "MCP_RC ${rc}"
+set clocks [all_clocks]
+if {[llength $clocks] != 1} { error "Expected one clock" }
+puts "MCP_CLOCK [llength $clocks] [get_property [lindex $clocks 0] period] [llength [all_registers -clock_pins -clock $clocks]]"
+report_checks -path_delay max -digits 6
+report_checks -path_delay min -digits 6
+report_wns -digits 6
+report_tns -digits 6
+puts "MCP_SETUP"
+report_worst_slack -max -digits 6
+puts "MCP_HOLD"
+report_worst_slack -min -digits 6
+puts "MCP_TIMING_END"`;
+}
+
+/** Keep the sparse scale grid on large blocks, with an explicit compact
+ * pitch for cores narrower than the standard 56 micron stripe pair. */
+function gridForCore(plat: PlatformPaths): string {
+  if (!plat.pdn) return '';
+  const compact = { ...plat, pdn: { ...plat.pdn, stripes: plat.pdn.stripes.map(
+    s => s.followpins ? s : { ...s, pitch: 22 }
+  ) }};
+  return `set core [[ord::get_db_block] getCoreArea]
+set width [expr {min([$core dx],[$core dy]) / double([[ord::get_db_tech] getDbUnitsPerMicron])}]
+if {$width < 35} {
+  puts "MCP_PDN_PITCH 22"
+${generatePdnCommands(compact)}
+} else {
+  puts "MCP_PDN_PITCH 56"
+${generatePdnCommands(plat)}
+}`;
+}
+
 export function generatePnrTcl(options: PnrScriptOptions, defaultPlatform: PlatformPaths): string {
   const plat = options.platform || defaultPlatform;
   const util = options.coreUtilization ?? 0.7;
   const outputDef = options.outputDef || `${options.topModule}_pnr.def`;
 
-  let sdcCommands = '';
-  if (options.sdcFile) {
-    sdcCommands = `read_sdc "${options.sdcFile}"`;
-  } else if (options.clockPeriodNs) {
-    sdcCommands = `
-current_design "${options.topModule}"
-if {[get_ports -quiet clk] != ""} {
-  create_clock -name core_clock -period ${options.clockPeriodNs} [get_ports clk]
-} elseif {[get_ports -quiet clock] != ""} {
-  create_clock -name core_clock -period ${options.clockPeriodNs} [get_ports clock]
-} else {
-  create_clock -name core_clock -period ${options.clockPeriodNs} [lindex [all_inputs] 0]
-}
-set_input_delay -clock core_clock [expr ${options.clockPeriodNs} * 0.1] [all_inputs]
-set_output_delay -clock core_clock [expr ${options.clockPeriodNs} * 0.1] [all_outputs]
-`;
-  }
+  const sdcCommands = clockTcl(options);
 
   const utilPercent = Math.round(util * 100);
   const placeDensity = Math.min(0.95, util + (plat.densityMargin ?? 0));
@@ -242,7 +280,7 @@ set_output_delay -clock core_clock [expr ${options.clockPeriodNs} * 0.1] [all_ou
     options.tapcells && plat.tapcellMaster
       ? `tapcell -tapcell_master ${plat.tapcellMaster} -endcap_master ${plat.endcapMaster} -distance ${plat.tapDistance}`
       : '';
-  const pdnCmd = options.pdn && plat.pdn ? generatePdnCommands(plat) : '';
+  const pdnCmd = options.pdn && plat.pdn ? gridForCore(plat) : '';
   const wireRc = [
     plat.wireRcSignalLayer ? `set_wire_rc -signal -layer ${plat.wireRcSignalLayer}` : '',
     plat.wireRcClockLayer ? `set_wire_rc -clock -layer ${plat.wireRcClockLayer}` : '',
@@ -252,6 +290,27 @@ set_output_delay -clock core_clock [expr ${options.clockPeriodNs} * 0.1] [all_ou
   const ctsBlock = options.cts
     ? `${generateCtsCommand(plat)}\nset_propagated_clock [all_clocks]\ndetailed_placement`
     : '';
+  const repair = options.cts && plat.rcxModel
+    ? `estimate_parasitics -placement
+${reportTcl("placement", true)}
+repair_timing -hold -hold_margin 0.04 -max_buffer_percent 40
+detailed_placement` : '';
+  const powered = options.pdn && options.cts && plat.spiceModels
+    ? `global_connect
+write_cdl -include_fillers -masters {${plat.spiceModels}} "${outputDef}.powered.cdl"` : '';
+  const parasitics = options.detailRoute && plat.rcxModel
+    ? `define_process_corner -ext_model_index 0 nominal
+extract_parasitics -ext_model_file "${plat.rcxModel}"
+write_spef "${outputDef}.spef"
+read_spef "${outputDef}.spef"
+${reportTcl("extracted")}`
+    : `if {[catch {estimate_parasitics -global_routing}]} {
+  estimate_parasitics -placement
+  set mcp_rc placement
+} else {
+  set mcp_rc global-routing
+}
+${reportTcl("$mcp_rc")}`;
   const routingLayers = plat.signalRoutingLayers
     ? `set_routing_layers -signal ${plat.signalRoutingLayers}${
         plat.clockRoutingLayers ? ` -clock ${plat.clockRoutingLayers}` : ''
@@ -288,22 +347,21 @@ ${tapCmd}
 ${pdnCmd}
 ${wireRc}
 
-global_placement -density ${placeDensity}
+set desired_density ${placeDensity}
+set available_density [gpl::get_global_placement_uniform_density]
+if {$available_density > 1.0} { error "Insufficient core area after fixed cell placement" }
+global_placement -density [expr {min(1.0, max($desired_density, $available_density + 0.01))}]
 detailed_placement
 ${ctsBlock}
+${repair}
 
 ${routingLayers}
 ${grCmd}
 ${drCmd}
 ${fillCmd}
 
-if {[catch {estimate_parasitics -global_routing}]} {
-  estimate_parasitics -placement
-}
-report_checks -path_delay max
-report_wns
-report_tns
-report_worst_slack -max
+${powered}
+${parasitics}
 
 write_def "${outputDef}"
 puts "PNR_COMPLETE: ${outputDef}"
@@ -422,14 +480,7 @@ export function generateStaTcl(
 ): string {
   const plat = options.platform || defaultPlatform;
 
-  let sdcCommands = '';
-  if (options.sdcFile) {
-    sdcCommands = `read_sdc "${options.sdcFile}"`;
-  } else if (options.clockPeriodNs) {
-    sdcCommands = `
-create_clock [all_inputs] -name core_clock -period ${options.clockPeriodNs}
-`;
-  }
+  const sdcCommands = clockTcl(options);
 
   return `
 read_lef "${plat.techLef}"
@@ -441,10 +492,7 @@ read_def "${options.defFile}"
 ${sdcCommands}
 
 estimate_parasitics -placement
-report_checks -path_delay max
-report_wns
-report_tns
-report_worst_slack -max
+${reportTcl("placement")}
 `;
 }
 
@@ -464,21 +512,7 @@ export function generateCtsTcl(
   const plat = options.platform || defaultPlatform;
   const outputDef = options.outputDef || `${options.topModule}_cts.def`;
 
-  let sdcCommands = '';
-  if (options.sdcFile) {
-    sdcCommands = `read_sdc "${options.sdcFile}"`;
-  } else if (options.clockPeriodNs) {
-    sdcCommands = `
-current_design "${options.topModule}"
-if {[get_ports -quiet clk] != ""} {
-  create_clock -name core_clock -period ${options.clockPeriodNs} [get_ports clk]
-} elseif {[get_ports -quiet clock] != ""} {
-  create_clock -name core_clock -period ${options.clockPeriodNs} [get_ports clock]
-} else {
-  create_clock -name core_clock -period ${options.clockPeriodNs} [lindex [all_inputs] 0]
-}
-`;
-  }
+  const sdcCommands = clockTcl(options);
 
   return `
 read_lef "${plat.techLef}"
@@ -492,8 +526,7 @@ ${sdcCommands}
 ${generateCtsCommand(plat)}
 
 estimate_parasitics -placement
-report_wns
-report_tns
+${reportTcl("placement")}
 
 write_def "${outputDef}"
 puts "CTS_COMPLETE: ${outputDef}"
@@ -513,7 +546,7 @@ export function generatePdnTcl(
 ): string {
   const plat = options.platform || defaultPlatform;
   const outputDef = options.outputDef || `${options.topModule}_pdn.def`;
-  const pdn = generatePdnCommands(plat);
+  const pdn = gridForCore(plat);
   if (!pdn) {
     throw new Error('generatePdnTcl: platform defines no PDN config');
   }
@@ -574,14 +607,7 @@ export function generatePowerTcl(
 ): string {
   const plat = options.platform || defaultPlatform;
 
-  let sdcCommands = '';
-  if (options.sdcFile) {
-    sdcCommands = `read_sdc "${options.sdcFile}"`;
-  } else if (options.clockPeriodNs) {
-    sdcCommands = `
-create_clock [all_inputs] -name core_clock -period ${options.clockPeriodNs}
-`;
-  }
+  const sdcCommands = clockTcl(options);
 
   return `
 read_lef "${plat.techLef}"

@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolRunner } from '../runner.js';
 import { getDefaultPlatformPaths, generateStaTcl } from '../flow/generator.js';
-import { parseOpenStaReport } from '../parsers/sta_parser.js';
+import { timingSection } from '../parsers/sta_parser.js';
 import { StaCornersResult } from '../parsers/types.js';
 
 export const openroadStaCornersSchema = z.object({
@@ -17,7 +17,7 @@ export const openroadStaCornersSchema = z.object({
     .optional()
     .describe('Optional corner labels matching liberty_files order.'),
   sdc_file: z.string().optional().describe('Optional SDC timing constraints file path'),
-  clock_period_ns: z.number().optional().default(1.0).describe('Target clock period in ns if no SDC provided (default: 1.0)'),
+  clock_period_ns: z.number().positive().optional().describe('Target clock period in ns if no SDC provided (default: 1.0)'),
   cwd: z.string().optional().describe('Optional working directory'),
   timeout_ms: z.number().optional().default(60000).describe('Timeout per corner in milliseconds'),
 });
@@ -76,20 +76,24 @@ export async function handleOpenroadStaCorners(
       timeoutMs: args.timeout_ms,
     });
 
-    if (res.exitCode !== 0) {
+    if (res.timedOut || res.exitCode !== 0) {
       result.success = false;
       result.allMet = false;
       result.errors.push(`Corner '${corner}' STA failed: ${res.stderr.trim() || 'execution failed'}`);
       continue;
     }
 
-    const parsed = parseOpenStaReport(res.stdout);
+    const parsed = timingSection(res.stdout, args.clock_period_ns);
+    if (!parsed.timing.valid) {
+      result.success = false;
+      result.allMet = false;
+      result.errors.push("Invalid timing evidence for corner " + corner);
+      continue;
+    }
     result.corners.push({
       corner,
       liberty,
-      wns: parsed.timing.wns,
-      tns: parsed.timing.tns,
-      timingMet: parsed.timing.timingMet,
+      ...parsed.timing,
     });
     if (!parsed.timing.timingMet) result.allMet = false;
   }
@@ -97,6 +101,7 @@ export async function handleOpenroadStaCorners(
   let worstWns: number | undefined;
   let worstCorner: string | undefined;
   for (const c of result.corners) {
+    if (c.wns === null) continue;
     if (worstWns === undefined || c.wns < worstWns) {
       worstWns = c.wns;
       worstCorner = c.corner;

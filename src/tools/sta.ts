@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { ToolRunner } from '../runner.js';
 import { resolvePlatformPaths, generateStaTcl } from '../flow/generator.js';
-import { parseOpenStaReport } from '../parsers/sta_parser.js';
+import { timingSection } from '../parsers/sta_parser.js';
 import { StaResult } from '../parsers/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -14,7 +14,7 @@ export const openroadStaSchema = z.object({
   def_file: z.string().describe('DEF file path (placed or routed)'),
   top_module: z.string().describe('Name of the top-level module'),
   sdc_file: z.string().optional().describe('Optional SDC timing constraints file'),
-  clock_period_ns: z.number().optional().default(1.0).describe('Target clock period in ns (default: 1.0)'),
+  clock_period_ns: z.number().positive().optional().describe('Target clock period in ns (default: 1.0)'),
   platform: z.enum(['nangate45', 'sky130']).optional().default('nangate45').describe("Process platform (default: 'nangate45'). 'sky130' needs MCP_OPENROAD_PDK_ROOT."),
   cwd: z.string().optional().describe('Optional working directory'),
   timeout_ms: z.number().optional().default(30000).describe('Timeout in milliseconds'),
@@ -41,16 +41,17 @@ export async function handleOpenroadSta(
     timeoutMs: args.timeout_ms,
   });
 
-  const parsed = parseOpenStaReport(res.stdout);
+  const parsed = timingSection(res.stdout, args.clock_period_ns);
 
+  const success = res.exitCode === 0 && !res.timedOut && parsed.timing.valid;
   const result: StaResult = {
-    timingMet: parsed.timing.timingMet,
-    wns: parsed.timing.wns,
-    tns: parsed.timing.tns,
-    clockPeriod: args.clock_period_ns,
+    ...parsed.timing,
+    success,
+    valid: success,
+    timingMet: success && parsed.timing.timingMet,
     criticalPaths: parsed.criticalPaths,
     warnings: [],
-    errors: res.exitCode !== 0 ? [res.stderr.trim() || 'STA execution failed'] : [],
+    errors: success ? [] : [res.stderr.trim() || 'STA missing valid setup, hold or clock constraints'],
   };
 
   return {

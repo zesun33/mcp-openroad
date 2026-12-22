@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { ToolRunner } from '../runner.js';
-import { assertDefWritten } from '../def_guard.js';
+import { assertDefWritten, artifactStamp } from '../def_guard.js';
 import { resolvePlatformPaths, generateRouteTcl } from '../flow/generator.js';
 import { parseOpenRoadOutput } from '../parsers/metric_parser.js';
 import { RoutingResult } from '../parsers/types.js';
@@ -36,14 +36,15 @@ export async function handleOpenroadRoute(
     defaultPlatform
   );
 
+  const before = artifactStamp(args.cwd, outDef);
   const res = await runner.runTcl(tcl, {
     cwd: args.cwd,
     timeoutMs: args.timeout_ms,
   });
 
   const metrics = parseOpenRoadOutput(res.stdout, res.stderr);
-  const markersOk = res.exitCode === 0 && res.stdout.includes('ROUTE_COMPLETE');
-  const missingDef = markersOk ? assertDefWritten(args.cwd, outDef) : null;
+  const markersOk = res.exitCode === 0 && !res.timedOut && !/^Error:|\[ERROR /m.test(res.stdout + "\n" + res.stderr) && res.stdout.includes('ROUTE_COMPLETE');
+  const missingDef = markersOk ? assertDefWritten(args.cwd, outDef, before, args.top_module) : null;
   const success = markersOk && missingDef === null;
 
   // Count DRC violations if any
@@ -55,7 +56,7 @@ export async function handleOpenroadRoute(
     drcViolations: drcMatches,
     defFile: success ? outDef : undefined,
     warnings: metrics.warnings.slice(0, 10),
-    errors: missingDef ? [missingDef] : res.exitCode !== 0 ? [res.stderr.trim() || 'Routing failed'] : [],
+    errors: missingDef ? [missingDef] : !markersOk ? [res.stderr.trim() || 'Routing failed'] : [],
   };
 
   return {

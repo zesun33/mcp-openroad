@@ -11,6 +11,7 @@ import { handleOpenroadPlace } from '../src/tools/place.js';
 import { handleOpenroadRoute } from '../src/tools/route.js';
 import { handleOpenroadCts } from '../src/tools/cts.js';
 import { handleOpenroadDetailRoute } from '../src/tools/detail_route.js';
+import { handleOpenroadSta } from '../src/tools/sta.js';
 import { handleOpenroadStaCorners } from '../src/tools/sta_corners.js';
 import { handleOpenroadPower } from '../src/tools/power.js';
 import { handleOpenroadEval } from '../src/tools/eval.js';
@@ -123,10 +124,16 @@ test('Integration: deep flow place -> CTS -> route -> detail_route -> power', as
     timeout_ms: 300000,
   });
   const drouteData = JSON.parse(droute.content[0].text);
-  assert.equal(drouteData.success, true);
+  // DRT-0073 pin-access failures used to pass with no wires.
+  if (!drouteData.success) {
+    assert.equal(drouteData.defFile, undefined);
+    assert.ok(drouteData.drcIssues > 0 || drouteData.routedWires === 0, JSON.stringify(drouteData));
+    assert.ok(drouteData.errors.length);
+  } else {
+    assert.ok(drouteData.routedWires > 0);
+  }
   assert.equal(typeof drouteData.drcIssues, 'number');
   assert.ok(Array.isArray(drouteData.drcSamples));
-  assert.equal(typeof drouteData.routedWires, 'number');
 
   // Non-CTS path routes real geometry: guards the zero-wire blind spot.
   const route2 = await handleOpenroadRoute(runner, {
@@ -177,6 +184,16 @@ test('Integration: openroad_sta_corners reports per-corner timing', async () => 
   assert.equal(data.corners[0].corner, 'typical');
   assert.equal(typeof data.corners[0].wns, 'number');
   assert.equal(data.worstCorner, 'typical');
+
+  const conflict = await handleOpenroadSta(runner, {
+    def_file: 'deep_place_tmp.def', top_module: 'counter', sdc_file: 'fixtures/counter.sdc',
+    clock_period_ns: 2, cwd: projectRoot, timeout_ms: 60000,
+  });
+  const failed = JSON.parse(conflict.content[0].text);
+  assert.equal(failed.clockPeriod, 1);
+  assert.equal(failed.success, false);
+  assert.equal(failed.valid, false);
+  assert.equal(failed.timingMet, false);
 });
 
 test('Integration: openroad_eval runs ad-hoc Tcl', async () => {
@@ -233,7 +250,7 @@ test('Integration (PDK): openroad_pnr routes counter on sky130', { skip: !PDK_RO
   const res = await handleOpenroadPnr(runner, {
     netlist_file: 'fixtures/counter_sky130.v',
     top_module: 'counter',
-    sdc_file: 'fixtures/counter.sdc',
+    sdc_file: 'fixtures/counter_sky130.sdc',
     platform: 'sky130',
     core_utilization: 0.5,
     output_def: 'counter_sky130_tmp.def',
@@ -255,9 +272,10 @@ test('Integration (PDK): openroad_pnr detail_route writes real wires on sky130',
   const res = await handleOpenroadPnr(runner, {
     netlist_file: 'fixtures/counter_sky130.v',
     top_module: 'counter',
-    sdc_file: 'fixtures/counter.sdc',
+    sdc_file: 'fixtures/counter_sky130.sdc',
     platform: 'sky130',
-    core_utilization: 0.5,
+    // Endcaps and taps consume large fractions of these short rows.
+    core_utilization: 0.35,
     detail_route: true,
     tapcells: true,
     fillers: true,
@@ -275,7 +293,7 @@ test('Integration (PDK): openroad_pnr detail_route writes real wires on sky130',
   // placement suffixes, so anchor on the cell name, not end-of-line).
   const comps = def.match(/^\s*-\s+\S+\s+sky130_fd_sc_hd__\S+/gm) || [];
   assert.ok(comps.length > 11, `expected tap/fill insertion beyond 11 cells, got ${comps.length}`);
-  assert.ok(def.includes('sky130_fd_sc_hd__tap_1'), 'expected tap cells in DEF');
+  assert.ok(def.includes('sky130_fd_sc_hd__tapvpwrvgnd_1'), 'expected tap cells in DEF');
 });
 
 test('Integration: openroad_pnr tapcells on nangate45 fails honestly', async () => {
@@ -292,4 +310,60 @@ test('Integration: openroad_pnr tapcells on nangate45 fails honestly', async () 
     }),
     /no tapcell masters/
   );
+});
+
+test('Integration: missing constraints cannot reuse an old DEF or pass timing', async () => {
+  const output = 'missing_sdc_tmp.def';
+  const old = 'DESIGN counter ;\nEND DESIGN\n';
+  await fs.writeFile(path.join(projectRoot, output), old);
+  const res = await handleOpenroadPnr(new ToolRunner(), {
+    netlist_file: 'fixtures/counter_netlist.v', top_module: 'counter',
+    sdc_file: 'fixtures/nonexistent.sdc', core_utilization: 0.4,
+    output_def: output, cwd: projectRoot, timeout_ms: 60000,
+  });
+  const data = JSON.parse(res.content[0].text);
+  assert.equal(data.success, false);
+  assert.equal(data.timing.valid, false);
+  assert.equal(data.timing.timingMet, false);
+  assert.equal(data.defFile, undefined);
+  assert.ok(data.errors.length);
+  assert.equal(await fs.readFile(path.join(projectRoot, output), 'utf8'), old);
+});
+
+test('Integration (PDK): repair SKY130 hold and export the post-CTS powered reference', { skip: !PDK_ROOT }, async () => {
+  const res = await handleOpenroadPnr(new ToolRunner(), {
+    netlist_file: 'fixtures/counter_sky130.v', top_module: 'counter',
+    sdc_file: 'fixtures/counter_sky130.sdc', clock_period_ns: 2,
+    platform: 'sky130', core_utilization: 0.35, detail_route: true,
+    tapcells: true, pdn: true, cts: true, fillers: true,
+    output_def: 'counter_sky130_full_tmp.def', cwd: projectRoot, timeout_ms: 300000,
+  });
+  const data = JSON.parse(res.content[0].text);
+  assert.equal(data.success, true, JSON.stringify(data));
+  assert.ok(data.preRepairTiming.valid && data.preRepairTiming.holdSlack < 0);
+  assert.ok(data.holdBuffers >= 1);
+  assert.equal(data.timing.clockPeriod, 2);
+  assert.equal(data.timing.parasitics, 'extracted');
+  assert.ok(data.timing.valid && data.timing.timingMet);
+  assert.ok(data.timing.setupSlack >= 0 && data.timing.holdSlack >= 0);
+  assert.ok(data.routedWires > 0);
+  assert.equal(data.routeViolations, 0);
+  assert.match(await fs.readFile(path.join(projectRoot, data.spefFile), 'utf8'), /^\*D_NET\s/m);
+  const ref = await fs.readFile(path.join(projectRoot, data.poweredSpiceFile), 'utf8');
+  assert.match(ref.replace(/\n\+\s*/g, ' '), /^\.subckt counter\b.*\bVSS VDD\b/im);
+  assert.match(ref, /^Xclkbuf/m);
+  assert.match(ref, /sky130_fd_sc_hd__dlygate/);
+});
+
+test('Integration: PNR infers one clock from clk when the SDC is omitted', async () => {
+  const res = await handleOpenroadPnr(new ToolRunner(), {
+    netlist_file: 'fixtures/counter_netlist.v', top_module: 'counter',
+    core_utilization: 0.35, clock_period_ns: 2,
+    output_def: 'inferred_sdc_tmp.def', cwd: projectRoot, timeout_ms: 60000,
+  });
+  const data = JSON.parse(res.content[0].text);
+  assert.equal(data.success, true, JSON.stringify(data));
+  assert.ok(data.timing.valid);
+  assert.equal(data.timing.clockPeriod, 2);
+  assert.equal(data.timing.clockCount, 1);
 });

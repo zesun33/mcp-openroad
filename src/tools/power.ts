@@ -8,7 +8,7 @@ export const openroadPowerSchema = z.object({
   def_file: z.string().describe('DEF file path (placed or routed)'),
   top_module: z.string().describe('Name of the top-level module'),
   sdc_file: z.string().optional().describe('Optional SDC timing constraints file path'),
-  clock_period_ns: z.number().optional().default(1.0).describe('Target clock period in ns if no SDC provided (default: 1.0)'),
+  clock_period_ns: z.number().positive().optional().describe('Target clock period in ns if no SDC provided (default: 1.0)'),
   platform: z.enum(['nangate45', 'sky130']).optional().default('nangate45').describe("Process platform (default: 'nangate45'). 'sky130' needs MCP_OPENROAD_PDK_ROOT."),
   cwd: z.string().optional().describe('Optional working directory'),
   timeout_ms: z.number().optional().default(60000).describe('Timeout in milliseconds'),
@@ -38,7 +38,7 @@ export async function handleOpenroadPower(
   const metrics = parseOpenRoadOutput(res.stdout, res.stderr);
   const power = parsePowerReport(res.stdout);
 
-  const success = res.exitCode === 0 && res.stdout.includes('POWER_COMPLETE');
+  const success = res.exitCode === 0 && !res.timedOut && Number.isFinite(power.totalW) && res.stdout.includes('POWER_COMPLETE');
 
   const result: PowerResult = {
     success,
@@ -48,7 +48,7 @@ export async function handleOpenroadPower(
     ...(power.leakageW !== undefined ? { leakageW: power.leakageW } : {}),
     ...(power.breakdown ? { breakdown: power.breakdown } : {}),
     warnings: metrics.warnings.slice(0, 10),
-    errors: res.exitCode !== 0 ? [res.stderr.trim() || 'Power analysis failed'] : [],
+    errors: !success ? [res.stderr.trim() || 'Power analysis failed'] : [],
   };
 
   return {

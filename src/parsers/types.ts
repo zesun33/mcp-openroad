@@ -9,9 +9,16 @@ export interface BoundingBox {
 
 export interface TimingMetrics {
   timingMet: boolean;
-  wns: number;
-  tns: number;
-  clockPeriod?: number;
+  wns: number | null;
+  tns: number | null;
+  clockPeriod: number | null;
+  clockCount: number;
+  clockSinks: number;
+  constrainedPaths: number;
+  setupSlack: number | null;
+  holdSlack: number | null;
+  parasitics: 'placement' | 'global-routing' | 'extracted' | 'unknown';
+  valid: boolean;
 }
 
 export interface CriticalPath {
@@ -35,6 +42,14 @@ export interface PnrResult {
   timing: TimingMetrics;
   defFile?: string;
   timedOut?: boolean;
+  preRepairTiming?: TimingMetrics;
+  holdBuffers?: number;
+  routedWires?: number;
+  routeViolations?: number;
+  poweredSpiceFile?: string;
+  spefFile?: string;
+  timingReportFile?: string;
+  liberty?: string;
   warnings: string[];
   errors: string[];
 }
@@ -70,11 +85,8 @@ export interface RoutingResult {
   errors: string[];
 }
 
-export interface StaResult {
-  timingMet: boolean;
-  wns: number;
-  tns: number;
-  clockPeriod?: number;
+export interface StaResult extends TimingMetrics {
+  success: boolean;
   criticalPaths: CriticalPath[];
   warnings: string[];
   errors: string[];
@@ -111,8 +123,8 @@ export interface PdnResult {
 export interface StaCorner {
   corner: string;
   liberty: string;
-  wns: number;
-  tns: number;
+  wns: number | null;
+  tns: number | null;
   timingMet: boolean;
 }
 

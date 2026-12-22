@@ -276,7 +276,10 @@ export class ToolRunner {
         }
       });
 
-      child.stdin.write(tclContent);
+      // OpenROAD reads stdin interactively and otherwise resumes after Tcl
+      // errors. Abort the command group before it can print success markers.
+      child.stdin.on('error', () => { /* process close supplies status */ });
+      child.stdin.write('if {[catch {\n' + tclContent + '\n} mcp_error]} { puts stderr $mcp_error; exit 1 }\n');
       child.stdin.end();
     });
   }
@@ -288,8 +291,8 @@ export class ToolRunner {
     return {
       runtime: this.runtime,
       image: this.runtime === 'host' ? 'host-native' : this.imageName,
-      openroadVersion: resOpenRoad.stdout.trim() || 'OpenROAD 2.0',
-      staVersion: resSta.stdout.trim() || 'OpenSTA',
+      openroadVersion: resOpenRoad.exitCode === 0 && !resOpenRoad.timedOut && resOpenRoad.stdout.trim() || 'Unknown',
+      staVersion: resSta.exitCode === 0 && !resSta.timedOut && resSta.stdout.trim() || 'Unknown',
       platforms: ['nangate45', 'sky130'],
     };
   }
